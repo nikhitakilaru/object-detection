@@ -1,0 +1,123 @@
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torchvision import datasets, transforms
+from torch.utils.data import DataLoader, Subset
+import numpy as np
+import os
+import tarfile
+import urllib.request
+
+# Set seed for reproducibility
+random_seed = 42
+np.random.seed(random_seed)
+torch.manual_seed(random_seed)
+
+# Download and extract the Imagenette2-160 dataset
+dataset_url = "https://s3.amazonaws.com/fast-ai-imageclas/imagenette2-160.tgz"
+dataset_path = "/content/imagenette2-160"
+if not os.path.exists(dataset_path):
+    print("Downloading dataset...")
+    urllib.request.urlretrieve(dataset_url, "imagenette2-160.tgz")
+    with tarfile.open("imagenette2-160.tgz", "r:gz") as tar:
+        tar.extractall(path="/content")
+    print("Dataset extracted!")
+
+# Define data transformation
+transform = transforms.Compose([
+    transforms.Resize((32, 32)),
+    transforms.ToTensor(),
+])
+
+# Load dataset using ImageFolder
+dataset = datasets.ImageFolder(root=dataset_path, transform=transform)
+
+# Select a subset of 10 images for testing with fixed random seed
+subset_size = 10
+subset_indices = np.random.choice(len(dataset), subset_size, replace=False)
+subset = Subset(dataset, subset_indices)
+loader = DataLoader(subset, batch_size=2, shuffle=True)
+
+# Define Residual Block with Vanishing Gradient Problem
+class ResidualBlock(nn.Module):
+    def _init_(self, in_channels, out_channels, stride=1, downsample=None):
+        super(ResidualBlock, self)._init_()
+        self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=3, stride=stride, padding=1)
+        self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3, padding=1)
+        self.sigmoid = nn.Sigmoid()  # Introduces vanishing gradient issue
+        self.downsample = downsample
+
+    def forward(self, x):
+        identity = x
+        if self.downsample is not None:
+            identity = self.downsample(x)
+        
+        out = self.conv1(x)
+        out = self.sigmoid(out)  # Problematic activation
+        out = self.conv2(out)
+        out += identity  # Skip connection
+        out = self.sigmoid(out)  # Problematic activation
+        return out
+
+# Define ResNet Model
+class ResNetMini(nn.Module):
+    def _init_(self, num_classes=2):
+        super(ResNetMini, self)._init_()
+        self.layer1 = nn.Sequential(
+            nn.Conv2d(3, 32, kernel_size=3, stride=1, padding=1),
+            nn.ReLU(inplace=True)  # Initial activation remains ReLU
+        )
+        self.res_block = ResidualBlock(32, 32)  # Introduces vanishing gradient
+        self.fc = nn.Linear(32 * 32 * 32, num_classes)
+
+    def forward(self, x):
+        x = self.layer1(x)
+        x = self.res_block(x)
+        x = x.view(x.size(0), -1)
+        x = self.fc(x)
+        return x
+
+# Initialize Model, Loss, and Optimizer
+model = ResNetMini(num_classes=len(dataset.classes))
+criterion = nn.CrossEntropyLoss()
+optimizer = optim.Adam(model.parameters(), lr=0.001)
+
+# Training Loop
+for epoch in range(5):  # Reduced epochs to focus on issue
+    model.train()
+    epoch_loss = 0
+    for images, labels in loader:
+        outputs = model(images)
+        loss = criterion(outputs, labels)
+        epoch_loss += loss.item()
+        
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+    print(f"Epoch [{epoch+1}/5], Loss: {epoch_loss / len(loader):.4f}")
+
+# Evaluation
+model.eval()
+correct, total = 0, 0
+with torch.no_grad():
+    for images, labels in loader:
+        outputs = model(images)
+        _, predicted = torch.max(outputs, 1)
+        total += labels.size(0)
+        correct += (predicted == labels).sum().item()
+
+accuracy = 100 * correct / total
+print(f'Accuracy on 10 selected images: {accuracy:.2f}%')
+
+# Visualizing Gradients to Demonstrate Vanishing
+gradients = []
+for images, labels in loader:
+    outputs = model(images)
+    loss = criterion(outputs, labels)
+    optimizer.zero_grad()
+    loss.backward()
+
+    # Capture gradients of the first convolutional layer
+    gradients.append(model.layer1[0].weight.grad.abs().mean().item())
+
+print("Average Gradient Magnitudes Per Batch:", gradients)
